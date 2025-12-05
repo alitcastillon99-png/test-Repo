@@ -1,4 +1,6 @@
-#!/usr/bin/sh
+#!/usr/bin/env bash
+set -euo pipefail
+IFS=$'\n\t'
 
 #####################################################################################################################
 # This program handles the loading and conversion of candidate VoLTE cdrs before pushing to project patric program  #
@@ -30,53 +32,98 @@ export INPUTFILE_RENAMER=$INPUTFILE_RENAMER
 export VAS_CHARGER_API=$VAS_CHARGER_API
 
 PATH=$PATH:/arbor/external_programs/programs/volte_cdr_processor
-export tstamp=`date +%Y%m%d%`
+readonly RUN_START_TS="$(date +%Y%m%d%H%M%S)"
+readonly RUN_START_DAY="${RUN_START_TS:0:8}"
+readonly tstamp="$RUN_START_DAY"
+
+timestamp() {
+	date +%Y%m%d%H%M%S
+}
+
 export OUTFILE=$OUTFILE
 export OUTFILEONE=$OUTFILEONE
 export OUTFILETWO=$OUTFILETWO
-
 
 ##CONVERTED INPUT FILENAME##
 export STDINPUTFILE=$PROGPATH/candidate_min.txt
 
 ##LOGS FILENAME##
-export LOGFILENAME=$LOGFOLDER/'load_file_'`date +%Y%m%d%H%M%S`.log
-export LOGFILENAME4=$LOGFOLDER/'truncate_'`date +%Y%m%d%H%M%S`.log
-export LOGFILENAME5=$LOGFOLDER/'update_masterlist_'`date +%Y%m%d%H%M%S`.log
-export LOGFILE=$LOGFOLDER/'generate_report'`date +%m%d%Y`.`date +%H%M%S`.log
+export LOGFILENAME="${LOGFOLDER}/load_file_${RUN_START_TS}.log"
+export LOGFILENAME4="${LOGFOLDER}/truncate_${RUN_START_TS}.log"
+export LOGFILENAME5="${LOGFOLDER}/update_masterlist_${RUN_START_TS}.log"
+export LOGFILE="${LOGFOLDER}/generate_report_${RUN_START_TS}.log"
 
-export VAR1=$1
+export VAR1=${1:-}
 
 
-mkdir -p $LOGFOLDER
-mkdir -p $OUTFOLDER
-mkdir -p $DONEFOLDER
-mkdir -p $INPUTDONEPATH
-mkdir -p $BADFILEPATH
-mkdir -p $DISCARDFILEPATH
-mkdir -p $INPUTPATH
+for dir in "$LOGFOLDER" "$OUTFOLDER" "$DONEFOLDER" "$INPUTDONEPATH" "$BADFILEPATH" "$DISCARDFILEPATH" "$INPUTPATH"; do
+	mkdir -p "$dir"
+done
+
+log() {
+	local message="${1:-}"
+	if [[ -z "$message" ]]; then
+		echo "" | tee -a "$LOGFILE"
+	else
+		echo "$message" | tee -a "$LOGFILE"
+	fi
+}
+
+log_section() {
+	local header="${1:-}"
+	log ""
+	log "================================================================================"
+	[[ -n "$header" ]] && log "$header"
+	log "================================================================================"
+}
+
+run_sql_script() {
+	local script="${1:?SQL script name required}"
+	local log_target="${2:?Log file required}"
+	local prompt_msg="${3:-Executing SQL script...}"
+
+	if [[ -f "$LOCKFILE" ]]; then
+		log "Lock file $LOCKFILE exists. Skipping $script to avoid overlap."
+		return 1
+	fi
+
+	touch "$LOCKFILE"
+	echo "Start connecting database $tstamp" >> "$log_target"
+
+	sqlplus -s "$BCV_USERID/$BCV_PASSWD@$BCV_CUST_DB" <<THEEND | tee -a "$log_target"
+set echo off
+set serveroutput on size unlimited
+PROMPT $prompt_msg
+@$PROGPATH/$script
+THEEND
+
+	rm -f "$LOCKFILE"
+}
 
 ############ Display Footer 
 file_renamer_footer() {
-		cd $PROGPATH 
+	(
+		cd "$PROGPATH" || return
 		pwd
-		print " bye" >> $INPUTFILE_RENAMER
-		print "EOF" >> $INPUTFILE_RENAMER
-		print "echo DONE" >> $INPUTFILE_RENAMER
-				
-		cd $PROGPATH
-		chmod 777 *
-		echo "" | tee -a $LOGFILE
-		echo "Renaming Input File ..............." | tee -a $LOGFILE
-		echo "" | tee -a $LOGFILE
-		$INPUTFILE_RENAMER | tee -a $LOGFILE
-		rm -R $INPUTFILE_RENAMER
+		{
+			printf ' bye\n'
+			printf 'EOF\n'
+			printf 'echo DONE\n'
+		} >> "$INPUTFILE_RENAMER"
+
+		chmod 777 ./*
+		log ""
+		log "Renaming Input File ..............."
+		log ""
+		"$INPUTFILE_RENAMER" | tee -a "$LOGFILE"
+		rm -f "$INPUTFILE_RENAMER"
+	)
 }
 
 delete_lockfile ()
 {
 	#remove lock file#
-	rm $LOCKFILE
+	rm -f "$LOCKFILE"
 }
 
 
@@ -95,70 +142,28 @@ check_oraerror ()
 
  pull_input_file () {
 
-if [[ ! -f $LOCKFILE ]]; then
-cd $PROGPATH
-	echo "START PROCESSING INPUT FILE TRANSFER."| tee -a $LOGFILE
-	./pull_ftp.sh | tee -a $LOGFILE
-	else
-	echo "Kindly check lock file: $LOCKFILE in path: $PROGPATH if it exist. "| tee -a $LOGFILE
-fi
+	if [[ -f "$LOCKFILE" ]]; then
+		log "Kindly check lock file: $LOCKFILE in path: $PROGPATH if it exists."
+		return
+	fi
 
+	(
+		cd "$PROGPATH" || return
+		log "START PROCESSING INPUT FILE TRANSFER."
+		./pull_ftp.sh | tee -a "$LOGFILE"
+	)
 }
 
 drop_table() {
-	cd $PROGPATH
-
-	if [[ ! -f $LOCKFILE ]]; then
-		touch $LOCKFILE
-		echo 'Start connecting database' $tstamp >> $LOGFILENAME4
-		sqlplus -s $BCV_USERID/$BCV_PASSWD@$BCV_CUST_DB << THEEND  | tee -a $LOGFILENAME4
-		set echo off
-		set serveroutput on size unlimited
-
-PROMPT Proceeds drop of reference tables...
-@$PROGPATH/drop_table.sql
-
-THEEND
-	rm -rf $LOCKFILE
-	fi
+	run_sql_script "drop_table.sql" "$LOGFILENAME4" "Proceeds drop of reference tables..."
 }
 
 create_table() {
-	cd $PROGPATH
-
-	if [[ ! -f $LOCKFILE ]]; then
-		touch $LOCKFILE
-		echo 'Start connecting database' $tstamp >> $LOGFILENAME4
-		sqlplus -s $BCV_USERID/$BCV_PASSWD@$BCV_CUST_DB << THEEND  | tee -a $LOGFILENAME4
-		set echo off
-		set serveroutput on size unlimited
-
-PROMPT Proceeds creation of reference tables...
-@$PROGPATH/create_table.sql
-
-THEEND
-	rm -rf $LOCKFILE
-	fi
+	run_sql_script "create_table.sql" "$LOGFILENAME4" "Proceeds creation of reference tables..."
 }
 
 process_mastertbl_partition () {
-
-cd $PROGPATH
-
-#START CALLING SQL#
-if [[ ! -f $LOCKFILE ]]; then
-	touch $LOCKFILE
-	echo 'Start connecting database' $tstamp >> $LOGFILE
-	sqlplus $BCV_USERID/$BCV_PASSWD@$BCV_CUST_DB << THEEND  | tee -a $LOGFILE
-	set echo off
-	set serveroutput on size unlimited
-
-PROMPT Proceeds adding master table partition ...
-@$PROGPATH/add_mastertbl_partition.sql
-
-THEEND
-rm -rf $LOCKFILE
-fi ###END CALLING SQL###
+	run_sql_script "add_mastertbl_partition.sql" "$LOGFILE" "Proceeds adding master table partition ..."
 }
 
 
@@ -216,7 +221,7 @@ EOF
 
 
 truncate_table() {
-  truncate_status=$(sqlplus -s "$BCV_USERID/$BCV_PASSWD@$BCV_CUST_DB" <<EOF | tee -a $LOGFILENAME4
+  sqlplus -s "$BCV_USERID/$BCV_PASSWD@$BCV_CUST_DB" <<EOF | tee -a "$LOGFILENAME4"
     SET HEAD OFF
     SET PAGESIZE 0
     SET TAB OFF
@@ -225,61 +230,57 @@ truncate_table() {
 	TRUNCATE TABLE REFUND_VOLTE_IN_LIST1;
     EXIT
 EOF
-  )
 }
 
 
 load_list () {
 
-cd $PROGPATH
-echo "================================================================================" | tee -a $LOGFILE
-echo "START EXECUTING UPDATE BATCH STATEMENTS" | tee -a $LOGFILE
-echo "================================================================================" | tee -a $LOGFILE
+	cd "$PROGPATH" || return
 
+	log_section "START EXECUTING UPDATE BATCH STATEMENTS"
 
-truncate_table
+	if ! truncate_table; then
+		log "Truncate failed."
+		return 1
+	fi
 
-  if [ $? -eq 0 ]; then
-    echo "Truncate was successful."
+	log "Truncate was successful."
 
-	cd $PROGPATH
-		./inputfile_renamer_creator.sh
+	./inputfile_renamer_creator.sh
 
-		if [[ ! -f $LOCKFILE ]]; then
+	if [[ -f "$LOCKFILE" ]]; then
+		log "Lock file $LOCKFILE exists. Skipping sqlldr execution."
+		return 1
+	fi
 
-			filename=$1
-			
-			set_fname_inctrl $filename
-			echo "$CONTROL_CONTENT" > $CTRLFILE			
-				
-			cp $INPUTPATH/$filename  $INPUTDONEPATH/$filename
-			cd $INPUTPATH
-			mv -f $filename ${STDINPUTFILE}
-	 
-			print "rename $filename $filename"_"`date +%Y%m%d%H%M%S`.done" >> $INPUTFILE_RENAMER		
+	local filename="${1:?Input filename is required}"
 
-	# #Run SQL Loader
-		cd $PROGPATH
+	set_fname_inctrl "$filename"
+	echo "$CONTROL_CONTENT" > "$CTRLFILE"
 
-		touch $LOCKFILE
-		date "+[%m-%d-%y %H:%M:%S]  Start sqlldr" | tee -a $LOGFILENAME
-		sqlldr $BCV_USERID/$BCV_PASSWD@$BCV_CUST_DB control=$CTRLFILE log=$LOGPATH/sqlload_`date +%Y%m%d%H%M%S`.log errors=10000000 skip=0
-		date "+[%m-%d-%y %H:%M:%S] End sqlldr"
-		date "+[%m-%d-%y %H:%M:%S] End sqlldr" | tee -a $LOGFILENAME
-		rm -rf $LOCKFILE  
-		fi	
-	
-  else
-    echo "Truncate failed."
-    # Handle failure
-  fi
+	cp "$INPUTPATH/$filename" "$INPUTDONEPATH/$filename"
+	mv -f "$INPUTPATH/$filename" "$STDINPUTFILE"
+
+	printf 'rename %s %s_%s.done\n' "$filename" "$filename" "$(timestamp)" >> "$INPUTFILE_RENAMER"
+
+	touch "$LOCKFILE"
+	local start_msg end_msg
+	start_msg="$(date "+[%m-%d-%y %H:%M:%S]  Start sqlldr")"
+	end_msg="$(date "+[%m-%d-%y %H:%M:%S]  End sqlldr")"
+
+	echo "$start_msg" | tee -a "$LOGFILENAME"
+	sqlldr "$BCV_USERID/$BCV_PASSWD@$BCV_CUST_DB" control="$CTRLFILE" log="$LOGPATH/sqlload_$(timestamp).log" errors=10000000 skip=0
+	echo "$end_msg" | tee -a "$LOGFILENAME"
+	rm -f "$LOCKFILE"
 }
 
 
 process_update_masterlist() {
-    if [ "$1" = "REFUND_OCS*" ]; then
-        # Logic for REFUND_OCS
-update_masterlist_status=$(sqlplus -s "$BCV_USERID/$BCV_PASSWD@$BCV_CUST_DB" <<EOF | tee -a $LOGFILENAME5
+	local file_pattern="${1:?File pattern required}"
+
+	case "$file_pattern" in
+		REFUND_OCS*)
+			sqlplus -s "$BCV_USERID/$BCV_PASSWD@$BCV_CUST_DB" <<EOF | tee -a "$LOGFILENAME5"
     SET HEADING OFF
     SET PAGESIZE 0
     SET TAB OFF
@@ -321,12 +322,10 @@ SELECT
     COMMIT;
     EXIT;
 EOF
-  )		
-        echo "Processing REFUND_OCS..."
-    elif [ "$1" = "REFUND_KENAN*" ]; then
-        # Logic for REFUND_KENAN
-
-update_masterlist_status=$(sqlplus -s "$BCV_USERID/$BCV_PASSWD@$BCV_CUST_DB" <<EOF | tee -a $LOGFILENAME5
+			log "Processing REFUND_OCS..."
+			;;
+		REFUND_KENAN*)
+			sqlplus -s "$BCV_USERID/$BCV_PASSWD@$BCV_CUST_DB" <<EOF | tee -a "$LOGFILENAME5"
     SET HEADING OFF
     SET PAGESIZE 0
     SET TAB OFF
@@ -427,12 +426,13 @@ inner join 	arbor.usage_types ut
     COMMIT;
     EXIT;
 EOF
-  )		
-        echo "Processing REFUND_KENAN..."
-    else
-        # Default case
-        echo "Invalid option: $1"
-    fi
+			log "Processing REFUND_KENAN..."
+			;;
+		*)
+			log "Invalid option: $file_pattern"
+			return 1
+			;;
+	esac
 }
 
 
@@ -452,61 +452,64 @@ process_update_masterlist_test() {
 
 load_ocs_rated_accts () {
 
-ocsFilename=$filePrefix"_"$ocsPrefix"*"
+	local ocs_pattern="${filePrefix}_${ocsPrefix}*"
+	local -a ocs_files=()
 
-cd $INPUTPATH
-for i in `ls $ocsFilename`
-do
-name=$i
-echo "name="$name
+	shopt -s nullglob
+	ocs_files=( "$INPUTPATH"/$ocs_pattern )
+	shopt -u nullglob
 
-#CALL load_list
-	load_list $name
-	
-#CALL process update masterlist table and pass the file prefix
-	process_update_masterlist $ocsFilename	
+	if [[ ${#ocs_files[@]} -eq 0 ]]; then
+		log "No OCS files found for pattern $ocs_pattern"
+		return 0
+	fi
 
-done
-
+	for file_path in "${ocs_files[@]}"; do
+		local name
+		name="$(basename "$file_path")"
+		log "Processing OCS file $name"
+		load_list "$name"
+		process_update_masterlist "$name"
+	done
 }
 
 load_kenan_rated_accts () {
 
-kenanFilename=$filePrefix"_"$kenanPrefix"*"
+	local kenan_pattern="${filePrefix}_${kenanPrefix}*"
+	local -a kenan_files=()
 
-cd $INPUTPATH
-for i in `ls $kenanFilename`
-do
-name=$i
-echo "name="$name
+	shopt -s nullglob
+	kenan_files=( "$INPUTPATH"/$kenan_pattern )
+	shopt -u nullglob
 
-#CALL load_list
-	load_list $name
-	
-#CALL process update masterlist table and pass the file prefix
-	process_update_masterlist $kenanFilename
+	if [[ ${#kenan_files[@]} -eq 0 ]]; then
+		log "No Kenan files found for pattern $kenan_pattern"
+		return 0
+	fi
 
-done
-
+	for file_path in "${kenan_files[@]}"; do
+		local name
+		name="$(basename "$file_path")"
+		log "Processing Kenan file $name"
+		load_list "$name"
+		process_update_masterlist "$name"
+	done
 }
 
 execute_vas_charger_api () {
 
-echo "=============================================" |tee -a $LOGFILE
-echo "Calling KENAN VAS_CHARGER API..." | tee -a $LOGFILE
-echo "=============================================" |tee -a $LOGFILE
+	log_section "Calling KENAN VAS_CHARGER API..."
 
-cd $VAS_CHARGER_API
-./run_VAS_CHARGER | tee -a $LOGFILE
-	
-#END RUN
+	(
+		cd "$VAS_CHARGER_API" || return
+		./run_VAS_CHARGER | tee -a "$LOGFILE"
+	)
 
-echo "END OF VAS CHARGER API: `date +%Y%m%d%H%M%S`" | tee -a $LOGFILE
+	log "END OF VAS CHARGER API: $(timestamp)"
 }
 
 
-run_extract()
-(
+run_extract() {
 
 #CALL pull_input_file file/s will be pulled in /arbordata/usage/remote/ready
 	pull_input_file
@@ -535,7 +538,8 @@ load_kenan_rated_accts
 #CALL KENAN VAS_CHARGER API	
 #execute_vas_charger_api
 
-)
+	log_section "run_extract completed"
+}
 
 ###START
 run_extract
