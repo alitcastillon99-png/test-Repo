@@ -1,0 +1,541 @@
+#!/usr/bin/sh
+
+#####################################################################################################################
+# This program handles the loading and conversion of candidate VoLTE cdrs before pushing to project patric program  #
+#									                                          										#
+# Author: Alexis Castillon           			                              										#
+# Date: 08/01/2025                                                      	  										#
+#####################################################################################################################
+
+. /arbor/external_programs/programs/volte_cdr_processor/path.ini
+. /arbor/external_programs/programs/ext_prog_ini_file.sh
+
+#DB PASSWORD#
+
+
+
+#BCV DB#
+export BCV_USERID=$PROD_CUSTUSER
+export BCV_PASSWD=$PROD_CUSTPWD
+export BCV_CUST_DB=$PROD_CUSTDB
+
+export PROGPATH=$PROGPATH
+export LOCKNAME=$LOCKFILE
+export LOGFOLDER=$LOGPATH
+export OUTFOLDER=$OUTPUTPATH
+export DONEFOLDER=$DONEPATH
+export INPUTPATH=$INPUTPATH
+export INPUTDONEPATH=$INPUTDONEPATH
+export INPUTFILE_RENAMER=$INPUTFILE_RENAMER
+export VAS_CHARGER_API=$VAS_CHARGER_API
+
+PATH=$PATH:/arbor/external_programs/programs/volte_cdr_processor
+export tstamp=`date +%Y%m%d%`
+export OUTFILE=$OUTFILE
+export OUTFILEONE=$OUTFILEONE
+export OUTFILETWO=$OUTFILETWO
+
+
+##CONVERTED INPUT FILENAME##
+export STDINPUTFILE=$PROGPATH/candidate_min.txt
+
+##LOGS FILENAME##
+export LOGFILENAME=$LOGFOLDER/'load_file_'`date +%Y%m%d%H%M%S`.log
+export LOGFILENAME4=$LOGFOLDER/'truncate_'`date +%Y%m%d%H%M%S`.log
+export LOGFILENAME5=$LOGFOLDER/'update_masterlist_'`date +%Y%m%d%H%M%S`.log
+export LOGFILE=$LOGFOLDER/'generate_report'`date +%m%d%Y`.`date +%H%M%S`.log
+
+export VAR1=$1
+
+
+mkdir -p $LOGFOLDER
+mkdir -p $OUTFOLDER
+mkdir -p $DONEFOLDER
+mkdir -p $INPUTDONEPATH
+mkdir -p $BADFILEPATH
+mkdir -p $DISCARDFILEPATH
+mkdir -p $INPUTPATH
+
+############ Display Footer 
+file_renamer_footer() {
+		cd $PROGPATH 
+		pwd
+		print " bye" >> $INPUTFILE_RENAMER
+		print "EOF" >> $INPUTFILE_RENAMER
+		print "echo DONE" >> $INPUTFILE_RENAMER
+				
+		cd $PROGPATH
+		chmod 777 *
+		echo "" | tee -a $LOGFILE
+		echo "Renaming Input File ..............." | tee -a $LOGFILE
+		echo "" | tee -a $LOGFILE
+		$INPUTFILE_RENAMER | tee -a $LOGFILE
+		rm -R $INPUTFILE_RENAMER
+}
+
+delete_lockfile ()
+{
+	#remove lock file#
+	rm $LOCKFILE
+}
+
+
+check_oraerror ()
+{
+	#checking of oracle error
+	grep "ORA-" $LOGPATH/$LOGFILENAME1 >  /dev/null 2>&1
+		
+	if [ $? -eq 0 ];then
+		echo "\nOracle Error Encountered. \nKindly check the log file: $LOGPATH/$LOGFILENAME1" | tee -a $LOGPATH/$LOGFILENAME1
+		
+		#delete process lockfile#
+		delete_lockfile
+	fi
+}
+
+ pull_input_file () {
+
+if [[ ! -f $LOCKFILE ]]; then
+cd $PROGPATH
+	echo "START PROCESSING INPUT FILE TRANSFER."| tee -a $LOGFILE
+	./pull_ftp.sh | tee -a $LOGFILE
+	else
+	echo "Kindly check lock file: $LOCKFILE in path: $PROGPATH if it exist. "| tee -a $LOGFILE
+fi
+
+}
+
+drop_table() {
+	cd $PROGPATH
+
+	if [[ ! -f $LOCKFILE ]]; then
+		touch $LOCKFILE
+		echo 'Start connecting database' $tstamp >> $LOGFILENAME4
+		sqlplus -s $BCV_USERID/$BCV_PASSWD@$BCV_CUST_DB << THEEND  | tee -a $LOGFILENAME4
+		set echo off
+		set serveroutput on size unlimited
+
+PROMPT Proceeds drop of reference tables...
+@$PROGPATH/drop_table.sql
+
+THEEND
+	rm -rf $LOCKFILE
+	fi
+}
+
+create_table() {
+	cd $PROGPATH
+
+	if [[ ! -f $LOCKFILE ]]; then
+		touch $LOCKFILE
+		echo 'Start connecting database' $tstamp >> $LOGFILENAME4
+		sqlplus -s $BCV_USERID/$BCV_PASSWD@$BCV_CUST_DB << THEEND  | tee -a $LOGFILENAME4
+		set echo off
+		set serveroutput on size unlimited
+
+PROMPT Proceeds creation of reference tables...
+@$PROGPATH/create_table.sql
+
+THEEND
+	rm -rf $LOCKFILE
+	fi
+}
+
+process_mastertbl_partition () {
+
+cd $PROGPATH
+
+#START CALLING SQL#
+if [[ ! -f $LOCKFILE ]]; then
+	touch $LOCKFILE
+	echo 'Start connecting database' $tstamp >> $LOGFILE
+	sqlplus $BCV_USERID/$BCV_PASSWD@$BCV_CUST_DB << THEEND  | tee -a $LOGFILE
+	set echo off
+	set serveroutput on size unlimited
+
+PROMPT Proceeds adding master table partition ...
+@$PROGPATH/add_mastertbl_partition.sql
+
+THEEND
+rm -rf $LOCKFILE
+fi ###END CALLING SQL###
+}
+
+
+set_fname_inctrl () {
+  local infile_name="$1"
+
+  echo "infile_name: $infile_name"
+
+  if echo "$infile_name" | grep -q '^REFUND_OCS'; then
+
+    CONTROL_CONTENT=$(cat <<EOF
+LOAD DATA
+infile 'candidate_min.txt' 
+BADFILE '/arbordata/external_programs/input/volte_cdr_processor/input_bad/candidate_min.bad' 
+DISCARDFILE '/arbordata/external_programs/input/volte_cdr_processor/input_discard/candidate_min.dis'
+APPEND
+INTO TABLE dev_user.REFUND_VOLTE_IN_LIST
+FIELDS TERMINATED BY "," TRAILING NULLCOLS 
+(
+  MIN,
+  SERVICE_ID,
+  DAYS,
+  CREATE_DATE DATE "YYYYMMDDHH24MISS",
+  PROCESS_DATE DATE "YYYYMMDDHH24MISS",  
+  AMOUNT,
+  PACKAGE_ID,
+  COMPONENT_ID,
+  FILENAME CONSTANT "$infile_name"
+)
+EOF
+)
+
+  elif echo "$infile_name" | grep -q '^REFUND_KENAN'; then
+
+    CONTROL_CONTENT=$(cat <<EOF
+LOAD DATA
+infile 'candidate_min.txt' 
+BADFILE '/arbordata/external_programs/input/volte_cdr_processor/input_bad/candidate_min.bad' 
+DISCARDFILE '/arbordata/external_programs/input/volte_cdr_processor/input_discard/candidate_min.dis'
+APPEND
+INTO TABLE dev_user.REFUND_VOLTE_IN_LIST1
+FIELDS TERMINATED BY "," TRAILING NULLCOLS 
+(
+  MIN,
+  CREATE_DATE DATE "YYYYMMDDHH24MISS",
+  SERVICE_ID,
+  TYPE_ID_USG,
+  FILENAME CONSTANT "$infile_name"
+)
+EOF
+)
+
+  fi
+}
+
+
+truncate_table() {
+  truncate_status=$(sqlplus -s "$BCV_USERID/$BCV_PASSWD@$BCV_CUST_DB" <<EOF | tee -a $LOGFILENAME4
+    SET HEAD OFF
+    SET PAGESIZE 0
+    SET TAB OFF
+    SET FEED OFF
+    TRUNCATE TABLE REFUND_VOLTE_IN_LIST;
+	TRUNCATE TABLE REFUND_VOLTE_IN_LIST1;
+    EXIT
+EOF
+  )
+}
+
+
+load_list () {
+
+cd $PROGPATH
+echo "================================================================================" | tee -a $LOGFILE
+echo "START EXECUTING UPDATE BATCH STATEMENTS" | tee -a $LOGFILE
+echo "================================================================================" | tee -a $LOGFILE
+
+
+truncate_table
+
+  if [ $? -eq 0 ]; then
+    echo "Truncate was successful."
+
+	cd $PROGPATH
+		./inputfile_renamer_creator.sh
+
+		if [[ ! -f $LOCKFILE ]]; then
+
+			filename=$1
+			
+			set_fname_inctrl $filename
+			echo "$CONTROL_CONTENT" > $CTRLFILE			
+				
+			cp $INPUTPATH/$filename  $INPUTDONEPATH/$filename
+			cd $INPUTPATH
+			mv -f $filename ${STDINPUTFILE}
+	 
+			print "rename $filename $filename"_"`date +%Y%m%d%H%M%S`.done" >> $INPUTFILE_RENAMER		
+
+	# #Run SQL Loader
+		cd $PROGPATH
+
+		touch $LOCKFILE
+		date "+[%m-%d-%y %H:%M:%S]  Start sqlldr" | tee -a $LOGFILENAME
+		sqlldr $BCV_USERID/$BCV_PASSWD@$BCV_CUST_DB control=$CTRLFILE log=$LOGPATH/sqlload_`date +%Y%m%d%H%M%S`.log errors=10000000 skip=0
+		date "+[%m-%d-%y %H:%M:%S] End sqlldr"
+		date "+[%m-%d-%y %H:%M:%S] End sqlldr" | tee -a $LOGFILENAME
+		rm -rf $LOCKFILE  
+		fi	
+	
+  else
+    echo "Truncate failed."
+    # Handle failure
+  fi
+}
+
+
+process_update_masterlist() {
+    if [ "$1" = "REFUND_OCS*" ]; then
+        # Logic for REFUND_OCS
+update_masterlist_status=$(sqlplus -s "$BCV_USERID/$BCV_PASSWD@$BCV_CUST_DB" <<EOF | tee -a $LOGFILENAME5
+    SET HEADING OFF
+    SET PAGESIZE 0
+    SET TAB OFF
+    SET FEEDBACK OFF
+    WHENEVER SQLERROR EXIT SQL.SQLCODE
+
+    INSERT INTO DEV_USER.VAS_CHARGER_INPUT_LIST 
+    with v0 as (
+				select distinct * from REFUND_VOLTE_IN_LIST tvil)
+SELECT
+		(select max(ref_no) from DEV_USER.VAS_CHARGER_INPUT_LIST) + rownum,
+		rvil.MIN,
+		rvil.SERVICE_ID,
+		rvil.CREATE_DATE,
+		rvil.PROCESS_DATE,
+		rvil.FILENAME,
+		s.PARENT_ACCOUNT_NO,
+		s.SUBSCR_NO,
+		60800001,
+        case    when ut.TAX_CLASS =  105 then 53800500 --'12percentComponent'
+                when ut.TAX_CLASS =  106 then 53800500 --'10percentComponent'
+                when ut.TAX_CLASS =  108 then 53800500 --'7.2percentComponent'
+        end,
+      rvil.AMOUNT,
+      NULL
+    FROM v0 rvil
+    INNER JOIN ARBOR.CUSTOMER_ID_EQUIP_MAP ciem
+      ON ciem.EXTERNAL_ID = rvil.MIN
+    INNER JOIN ARBOR.SERVICE s
+      ON s.SUBSCR_NO = ciem.SUBSCR_NO
+     AND s.SUBSCR_NO_RESETS = ciem.SUBSCR_NO_RESETS
+    INNER JOIN ARBOR.SERVICE_STATUS ss
+      ON ss.SUBSCR_NO = s.SUBSCR_NO
+     AND ss.SUBSCR_NO_RESETS = s.SUBSCR_NO_RESETS
+     AND ss.INACTIVE_DT IS NULL
+     inner join ARBOR.USAGE_TYPES ut
+     on ut.TYPE_ID_USG = rvil.PACKAGE_ID;
+
+    COMMIT;
+    EXIT;
+EOF
+  )		
+        echo "Processing REFUND_OCS..."
+    elif [ "$1" = "REFUND_KENAN*" ]; then
+        # Logic for REFUND_KENAN
+
+update_masterlist_status=$(sqlplus -s "$BCV_USERID/$BCV_PASSWD@$BCV_CUST_DB" <<EOF | tee -a $LOGFILENAME5
+    SET HEADING OFF
+    SET PAGESIZE 0
+    SET TAB OFF
+    SET FEEDBACK OFF
+    WHENEVER SQLERROR EXIT SQL.SQLCODE
+
+INSERT INTO DEV_USER.VAS_CHARGER_INPUT_LIST
+with v0 as (
+select distinct rvil.min,rvil.service_id, rvil.type_id_usg,rvil.create_date,rvil.filename, ciem.subscr_no, ciem.subscr_no_resets, s.parent_account_no, cpc.component_id, p.element_id,
+dense_rank () over (partition by ciem.external_id order by ciem.active_date desc, ciem.inactive_date nulls first) as ciem_rank,
+dense_rank () over (partition by ciem.external_id order by s.service_active_dt desc, s.service_inactive_dt nulls first) as s_rank,
+dense_rank () over (partition by p.parent_subscr_no order by p.product_active_dt desc,cpc.inactive_dt nulls first,cce.inactive_dt nulls first, p.view_id desc) as p_rank
+from		dev_user.refund_volte_in_list1 rvil
+inner join 	arbor.customer_id_equip_map ciem
+			on ciem.external_id = rvil.min
+inner join 	arbor.service s
+			on s.subscr_no = ciem.subscr_no
+			and s.subscr_no_resets = ciem.subscr_no_resets
+			and s.display_external_id_type = ciem.external_id_type
+inner join 	arbor.service_status ss
+			on ss.subscr_no = s.subscr_no
+			and ss.subscr_no_resets = s.subscr_no_resets
+			and ss.inactive_dt is null
+inner join  arbor.cmf_package_component cpc
+			on cpc.parent_account_no = s.parent_account_no
+			and cpc.parent_subscr_no = s.subscr_no
+			and cpc.parent_subscr_no_resets = s.subscr_no_resets 
+inner join 	arbor.cmf_component_element cce
+			on cce.component_inst_id = cpc.component_inst_id
+			and cce.component_inst_id_serv = cpc.component_inst_id_serv
+inner join 	arbor.product p
+			on p.parent_account_no = cpc.parent_account_no
+			and p.tracking_id = cce.association_id
+			and p.tracking_id_serv = cce.association_id_serv
+			and cce.association_type in (0, 1)
+inner join 	arbor.component_definition_values cdv
+			on cdv.component_id = p.component_id
+inner join 	dev_user.custom_msf2 cm2
+			on cm2.component_id = p.component_id
+			and cm2.component_id is not null
+			and cm2.msf_amount is not null --and ciem.EXTERNAL_ID = '09088116018'
+),
+v1 as (
+select		* 
+from 		v0
+where 		v0.ciem_rank = 1 and v0.s_rank = 1 and p_rank =1 --order by min asc
+),
+v2 as (
+select		distinct 
+			rvil.*, ru.fixed_charge_amt, ru.add_fixed_amt, ru.add_unit_rate, ru.add_implied_decimal, ru.add_unit_rate / 100000 as rate
+from		arbor.customer_id_equip_map ciem
+inner join  v1 rvil 
+			on rvil.min = ciem.external_id 	
+inner join	arbor.usage_types ut 
+			on ut.type_id_usg = rvil.type_id_usg --3126005--3126067 --this is the KUT
+inner join	arbor.descriptions d 
+			on ut.description_code = d.description_code
+inner join	arbor.usage_type_groups utg 
+			on utg.type_id_usg = ut.type_id_usg
+inner join	arbor.product_elements pe 
+			on utg.type_group_usg = pe.type_group_usg and pe.element_id = rvil.element_id --10100861--14212900 --
+inner join	arbor.rate_usage ru 
+			on ru.type_id_usg = ut.type_id_usg and ru.component_id = rvil.component_id-- 54308033
+			and ru.INACTIVE_DT is null
+inner join	arbor.jurisdictions ju 
+			on ru.jurisdiction = ju.jurisdiction
+inner join	arbor.descriptions jd 
+			on ju.description_code = jd.description_code
+inner join	arbor.usage_jurisdiction uj 
+			on ju.jurisdiction = uj.jurisdiction
+inner join	arbor.point_class_values pcv 
+			on pcv.point_class = uj.point_class_target
+inner join	arbor.usage_points up 
+			on up.point_class = uj.point_class_target and up.point_class = pcv.point_class--216343
+			and up.point = rvil.service_id --and rvil.min = '09399020408'
+)
+select
+			(select max(ref_no) from dev_user.vas_charger_input_list) + rownum,
+			rvil.min,
+			rvil.service_id,
+			rvil.create_date,
+			sysdate as process_date,
+			rvil.filename,
+			rvil.parent_account_no,
+			rvil.subscr_no,
+			60800001,
+			case    when ut.tax_class =  105 then 53800500 --'12percentComponent'
+					when ut.tax_class =  106 then 53800500 --'10percentComponent'
+					when ut.tax_class =  108 then 53800500 --'7.2percentComponent'
+			end,
+			rvil.rate,
+			null
+from 		v2 rvil
+inner join 	arbor.usage_types ut
+			on ut.type_id_usg = rvil.type_id_usg
+			;
+
+    COMMIT;
+    EXIT;
+EOF
+  )		
+        echo "Processing REFUND_KENAN..."
+    else
+        # Default case
+        echo "Invalid option: $1"
+    fi
+}
+
+
+process_update_masterlist_test() {
+
+
+  
+  
+
+  if [[ $? -ne 0 ]]; then
+    echo "SQL execution failed. Check logs for details." >> "$LOGFILENAME5"
+  else
+    echo "Masterlist update completed successfully." >> "$LOGFILENAME5"
+  fi
+}
+
+
+load_ocs_rated_accts () {
+
+ocsFilename=$filePrefix"_"$ocsPrefix"*"
+
+cd $INPUTPATH
+for i in `ls $ocsFilename`
+do
+name=$i
+echo "name="$name
+
+#CALL load_list
+	load_list $name
+	
+#CALL process update masterlist table and pass the file prefix
+	process_update_masterlist $ocsFilename	
+
+done
+
+}
+
+load_kenan_rated_accts () {
+
+kenanFilename=$filePrefix"_"$kenanPrefix"*"
+
+cd $INPUTPATH
+for i in `ls $kenanFilename`
+do
+name=$i
+echo "name="$name
+
+#CALL load_list
+	load_list $name
+	
+#CALL process update masterlist table and pass the file prefix
+	process_update_masterlist $kenanFilename
+
+done
+
+}
+
+execute_vas_charger_api () {
+
+echo "=============================================" |tee -a $LOGFILE
+echo "Calling KENAN VAS_CHARGER API..." | tee -a $LOGFILE
+echo "=============================================" |tee -a $LOGFILE
+
+cd $VAS_CHARGER_API
+./run_VAS_CHARGER | tee -a $LOGFILE
+	
+#END RUN
+
+echo "END OF VAS CHARGER API: `date +%Y%m%d%H%M%S`" | tee -a $LOGFILE
+}
+
+
+run_extract()
+(
+
+#CALL pull_input_file file/s will be pulled in /arbordata/usage/remote/ready
+	pull_input_file
+	
+#CALL drop_table and create_table
+	#drop_table
+	#create_table
+
+##TODO	
+##To process REFUND OCS rated
+##get input file with REFUND_OCS_Rated prefix
+##Load file in the Project Patric Temp table
+##Call Project Patric NRC creator
+##Generate process report
+
+##CALL process_mastertbl_partition
+	process_mastertbl_partition
+
+##CALL load_ocs_rated_accts
+#load_ocs_rated_accts
+
+##CALL load_kenan_rated_accts
+load_kenan_rated_accts
+
+
+#CALL KENAN VAS_CHARGER API	
+#execute_vas_charger_api
+
+)
+
+###START
+run_extract
